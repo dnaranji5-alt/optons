@@ -1,0 +1,891 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Theta Merchant - Options Seller</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+    <!-- Babel -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <style>
+        body { background-color: #0f172a; color: #e2e8f0; font-family: 'Inter', sans-serif; }
+        .card { background-color: #1e293b; border: 1px solid #334155; border-radius: 0.75rem; }
+        .input-dark { background-color: #0f172a; border: 1px solid #334155; color: white; }
+        .slider { -webkit-appearance: none; width: 100%; height: 6px; border-radius: 5px; background: #334155; outline: none; }
+        .slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; border-radius: 50%; background: #10b981; cursor: pointer; }
+        .tab-active { border-bottom: 2px solid #10b981; color: #10b981; }
+        .tab-inactive { color: #94a3b8; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo } = React;
+
+        // --- MATH UTILITIES ---
+
+        function normalCDF(x) {
+            if (isNaN(x)) return 0;
+            var t = 1 / (1 + 0.2316419 * Math.abs(x));
+            var d = 0.3989423 * Math.exp(-x * x / 2);
+            var prob = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+            if (x > 0) prob = 1 - prob;
+            return prob;
+        }
+
+        function blackScholes(S, K, T, r, sigma, type) {
+            S = parseFloat(S); K = parseFloat(K); T = parseFloat(T); r = parseFloat(r); sigma = parseFloat(sigma);
+            if (isNaN(S) || isNaN(K) || isNaN(T) || isNaN(r) || isNaN(sigma)) return 0;
+            if (T <= 0.001) return type === 'call' ? Math.max(0, S - K) : Math.max(0, K - S);
+            
+            const d1 = (Math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * Math.sqrt(T));
+            const d2 = d1 - sigma * Math.sqrt(T);
+            
+            if (type === 'call') {
+                return S * normalCDF(d1) - K * Math.exp(-r * T) * normalCDF(d2);
+            } else {
+                return K * Math.exp(-r * T) * normalCDF(-d2) - S * normalCDF(-d1);
+            }
+        }
+
+        function calculateGKVol(data) {
+            const lookback = 30;
+            if (!data || data.length < lookback) return 0.20;
+            
+            const slice = data.slice(-lookback);
+            let sumVar = 0;
+            slice.forEach(d => {
+                const h = parseFloat(d.high); const l = parseFloat(d.low);
+                const c = parseFloat(d.close); const o = parseFloat(d.open);
+                if (h <= 0 || l <= 0 || c <= 0 || o <= 0) return;
+                
+                const logHL = Math.log(h / l);
+                const logCO = Math.log(c / o);
+                const val = 0.5 * (logHL ** 2) - (2 * Math.log(2) - 1) * (logCO ** 2);
+                sumVar += val;
+            });
+
+            const dailyVar = sumVar / slice.length;
+            if (isNaN(dailyVar) || dailyVar <= 0) return 0.20;
+            return Math.sqrt(dailyVar) * Math.sqrt(252);
+        }
+
+        function calculateBeta(stockData, benchData) {
+            if (!stockData || !benchData || stockData.length < 10 || benchData.length < 10) return 1.0;
+
+            const stockMap = new Map(stockData.map(d => [d.date.split('T')[0], parseFloat(d.close)]));
+            const alignedStock = [];
+            const alignedBench = [];
+            
+            benchData.forEach(d => {
+                const date = d.date.split('T')[0];
+                const benchClose = parseFloat(d.close);
+                if (stockMap.has(date) && !isNaN(benchClose) && !isNaN(stockMap.get(date))) {
+                    alignedBench.push(benchClose);
+                    alignedStock.push(stockMap.get(date));
+                }
+            });
+
+            if (alignedStock.length < 10) return 1.0;
+
+            const stockRet = [];
+            const benchRet = [];
+            
+            for(let i=1; i < alignedStock.length; i++) {
+                stockRet.push((alignedStock[i] - alignedStock[i-1]) / alignedStock[i-1]);
+                benchRet.push((alignedBench[i] - alignedBench[i-1]) / alignedBench[i-1]);
+            }
+
+            const meanStock = stockRet.reduce((a,b)=>a+b,0) / stockRet.length;
+            const meanBench = benchRet.reduce((a,b)=>a+b,0) / benchRet.length;
+            
+            let cov = 0;
+            let varBench = 0;
+            
+            for(let i=0; i < stockRet.length; i++) {
+                cov += (stockRet[i] - meanStock) * (benchRet[i] - meanBench);
+                varBench += (benchRet[i] - meanBench) ** 2;
+            }
+            
+            if (varBench === 0) return 1.0;
+            const beta = cov / varBench;
+            return isNaN(beta) ? 1.0 : beta;
+        }
+
+        // --- SUB-COMPONENTS ---
+
+        const WheelStrategy = ({ option }) => {
+            const [nextStrike, setNextStrike] = useState(option.strike);
+            const [nextPremium, setNextPremium] = useState("");
+
+            // Step 1 Calculations (The current contract getting executed)
+            const collateral = option.type === 'put' ? option.strike * 100 : "Shares";
+            const initialCredit = option.mktPrice * 100;
+            
+            // For Put: Executed means buying shares. Cost Basis = Strike - Premium.
+            // For Call: Executed means selling shares. Cash received = Strike + Premium.
+            const costBasis = option.strike - option.mktPrice;
+            const effectiveSell = option.strike + option.mktPrice;
+
+            // Step 2 Calculations (The hypothetical next trade)
+            const nextPremVal = parseFloat(nextPremium) || 0;
+            const nextCredit = nextPremVal * 100;
+            
+            // Full Cycle Outcomes
+            let fullCycleProfit = 0;
+            let capitalGain = 0;
+            let totalPremiums = initialCredit + nextCredit;
+
+            if (option.type === 'put') {
+                // WHEEL: Sold Put -> Assigned -> Sell Call
+                // If Call is assigned (shares called away):
+                // Profit = (Call Strike - Put Strike) + Put Premium + Call Premium
+                // Actually simplified: (Call Strike - Net Cost Basis) + Call Premium? 
+                // Let's stick to standard accounting:
+                // Profit from stock = NextStrike - OptionStrike
+                // Profit from options = PutPrem + CallPrem
+                capitalGain = (nextStrike - option.strike) * 100;
+                fullCycleProfit = capitalGain + totalPremiums;
+            } else {
+                // WHEEL RE-ENTRY: Sold Call -> Assigned (Sold Stock) -> Sell Put
+                // This is less common to calculator because we don't know original stock purchase price.
+                // We will treat this as "Income Generation" phase.
+                // Total Income = Call Premium (captured) + Put Premium (new)
+                fullCycleProfit = totalPremiums; // Assuming Put expires worthless
+            }
+
+            const returnOnRisk = (fullCycleProfit / (option.strike * 100)) * 100;
+
+            return (
+                <div className="card p-4 mt-4 border-t-4 border-purple-500 bg-slate-800">
+                    <h4 className="font-bold text-white mb-4 flex items-center gap-2">
+                        <span>🎡 Wheel Strategy Simulator</span>
+                        <span className="text-xs font-normal text-slate-400 bg-slate-900 px-2 py-1 rounded border border-purple-900 text-purple-400">
+                            IF EXECUTED
+                        </span>
+                    </h4>
+
+                    {/* Step 1: The Assignment */}
+                    <div className="mb-6 relative">
+                        <div className="absolute left-4 top-4 bottom-0 w-0.5 bg-slate-700"></div>
+                        <div className="relative flex items-start gap-4 mb-4">
+                            <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center text-xs font-bold shrink-0 z-10 border-2 border-slate-600">1</div>
+                            <div>
+                                <h5 className="font-bold text-slate-200 text-sm">Assignment (Step 1)</h5>
+                                <p className="text-xs text-slate-400 mt-1">
+                                    {option.type === 'put' 
+                                        ? `You buy 100 shares at $${option.strike}.` 
+                                        : `Your shares are called away at $${option.strike}.`}
+                                </p>
+                                <div className="mt-2 text-xs bg-slate-900/50 p-2 rounded inline-block border border-slate-700">
+                                    {option.type === 'put' ? (
+                                        <>Effective Cost Basis: <span className="text-emerald-400 font-bold">${costBasis.toFixed(2)}</span></>
+                                    ) : (
+                                        <>Effective Sell Price: <span className="text-emerald-400 font-bold">${effectiveSell.toFixed(2)}</span></>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Step 2: The Next Trade */}
+                        <div className="relative flex items-start gap-4">
+                            <div className="w-8 h-8 rounded-full bg-purple-600 flex items-center justify-center text-xs font-bold shrink-0 z-10 text-white shadow-lg shadow-purple-900/50">2</div>
+                            <div className="w-full">
+                                <h5 className="font-bold text-purple-300 text-sm">
+                                    {option.type === 'put' ? "Sell Covered Call (Step 2)" : "Sell Cash-Secured Put (Re-entry)"}
+                                </h5>
+                                <div className="grid grid-cols-2 gap-3 mt-3">
+                                    <div>
+                                        <label className="text-[10px] text-slate-500 block mb-1">NEXT STRIKE ($)</label>
+                                        <input 
+                                            type="number" 
+                                            className="input-dark w-full p-2 rounded text-sm"
+                                            value={nextStrike}
+                                            onChange={e => setNextStrike(parseFloat(e.target.value))}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="text-[10px] text-slate-500 block mb-1">NEXT PREMIUM ($)</label>
+                                        <input 
+                                            type="number" 
+                                            className="input-dark w-full p-2 rounded text-sm border-purple-500/50 focus:border-purple-500"
+                                            value={nextPremium}
+                                            onChange={e => setNextPremium(e.target.value)}
+                                            placeholder="0.00"
+                                        />
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Grand Total */}
+                    <div className="bg-slate-900 rounded p-3 border border-slate-700">
+                        <div className="text-center text-xs font-bold text-slate-400 uppercase mb-2">Full Cycle Outcome (If Step 2 Executed)</div>
+                        <div className="grid grid-cols-3 gap-2 text-center">
+                            <div>
+                                <div className="text-[10px] text-slate-500">Total Premiums</div>
+                                <div className="text-emerald-400 font-bold text-sm">+${totalPremiums.toFixed(0)}</div>
+                            </div>
+                            <div>
+                                <div className="text-[10px] text-slate-500">{option.type === 'put' ? 'Stock Gain' : 'Income'}</div>
+                                <div className={`font-bold text-sm ${capitalGain >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                    {capitalGain >= 0 ? "+" : ""}{capitalGain.toFixed(0)}
+                                </div>
+                            </div>
+                            <div>
+                                <div className="text-[10px] text-slate-500">Total Profit</div>
+                                <div className="text-purple-400 font-bold text-lg">+${fullCycleProfit.toFixed(0)}</div>
+                            </div>
+                        </div>
+                        <div className="text-center mt-2 pt-2 border-t border-slate-800 text-[10px] text-slate-500">
+                            Return on Capital: <span className="text-white">{returnOnRisk.toFixed(2)}%</span>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const ExpiryOutcomeCalculator = ({ option, spot }) => {
+            const [targetPrice, setTargetPrice] = useState(spot);
+            
+            let profit = 0;
+            const credit = option.mktPrice;
+            const strike = option.strike;
+            
+            if (option.type === 'put') {
+                profit = (credit - Math.max(0, strike - targetPrice)) * 100;
+            } else {
+                const stockPnL = targetPrice - spot;
+                const optionPnL = credit - Math.max(0, targetPrice - strike);
+                profit = (stockPnL + optionPnL) * 100;
+            }
+
+            const isProfitable = profit >= 0;
+
+            return (
+                <div className="card p-4 mt-4 border border-slate-700 bg-slate-800/50">
+                    <h4 className="font-bold text-slate-200 mb-3 flex items-center gap-2 text-sm uppercase tracking-wider">
+                        <span>🎯 Expiration Price Checker</span>
+                    </h4>
+                    
+                    <div className="flex gap-4 items-center mb-4">
+                        <div className="flex-1">
+                            <label className="text-[10px] text-slate-500 block mb-1">HYPOTHETICAL STOCK PRICE ($)</label>
+                            <input 
+                                type="number" 
+                                value={targetPrice}
+                                onChange={(e) => setTargetPrice(parseFloat(e.target.value) || 0)}
+                                className="input-dark w-full p-2 rounded text-sm font-bold text-center border-blue-500/50 focus:border-blue-500"
+                            />
+                        </div>
+                        <div className="text-center">
+                            <div className="text-[10px] text-slate-500 mb-1">NET RETURN</div>
+                            <div className={`text-xl font-bold ${isProfitable ? 'text-green-400' : 'text-red-400'}`}>
+                                {isProfitable ? "+" : ""}${profit.toFixed(0)}
+                            </div>
+                        </div>
+                    </div>
+                    <p className="text-[10px] text-slate-500 text-center italic">
+                        *Calculated at expiration date.
+                    </p>
+                </div>
+            );
+        };
+
+        const SimpleExplanation = ({ option, spot }) => {
+            const breakEven = option.type === 'put' 
+                ? (option.strike - option.mktPrice).toFixed(2)
+                : (option.strike + option.mktPrice).toFixed(2);
+
+            return (
+                <div className="mt-6 p-4 rounded-xl bg-indigo-900/20 border border-indigo-500/30">
+                    <h4 className="font-bold text-indigo-300 mb-2 text-sm flex items-center gap-2">
+                        <span>👶 Explained for a 10-Year-Old</span>
+                    </h4>
+                    <div className="text-sm text-indigo-100 space-y-2 leading-relaxed">
+                        {option.type === 'put' ? (
+                            <>
+                                <p>
+                                    Imagine you are selling insurance on this stock. Someone is paying you 
+                                    <strong className="text-white"> ${(option.mktPrice * 100).toFixed(0)} </strong> 
+                                    just to promise you will buy the stock if it crashes.
+                                </p>
+                                <p>
+                                    If the stock stays above <strong className="text-white">${option.strike}</strong>, 
+                                    you keep all the money and do nothing!
+                                </p>
+                                <p>
+                                    If it drops below <strong className="text-white">${option.strike}</strong>, 
+                                    you buy it, but your real price is actually just 
+                                    <strong className="text-emerald-400"> ${breakEven}</strong> because of the free money you got.
+                                </p>
+                            </>
+                        ) : (
+                            <>
+                                <p>
+                                    Imagine you own this stock. You agree to sell it if it goes to <strong className="text-white">${option.strike}</strong>.
+                                </p>
+                                <p>
+                                    Because you promised this limit, someone pays you 
+                                    <strong className="text-white"> ${(option.mktPrice * 100).toFixed(0)} </strong> 
+                                    right now.
+                                </p>
+                                <p>
+                                    If it doesn't go that high, you keep the stock AND the money. 
+                                    If it does, you sell the stock for a profit PLUS keep the extra cash!
+                                </p>
+                            </>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        const ScenarioAnalyzer = ({ option, spot, vol, r }) => {
+            const [activeTab, setActiveTab] = useState('analysis');
+            const [simPricePercent, setSimPricePercent] = useState(0); 
+            const [simDays, setSimDays] = useState(0); 
+
+            // Standard Scenario Logic
+            const targetPrice = spot * (1 + simPricePercent / 100);
+            const daysRemaining = Math.max(0, option.daysToExp - simDays);
+            const T_new = daysRemaining / 365;
+            const buyBackPrice = blackScholes(targetPrice, option.strike, T_new, r, vol, option.type);
+            const credit = option.mktPrice > 0 ? option.mktPrice : option.fairVal;
+            const pnl = credit - buyBackPrice;
+            const returnPct = credit > 0 ? (pnl / credit) * 100 : 0; 
+            const collateral = option.type === 'put' ? (option.strike * 100) : (spot * 100);
+            const maxProfit = credit * 100;
+            const roc = (maxProfit / collateral) * 100;
+            const annualRoc = roc * (365 / option.daysToExp);
+
+            const outcomeExpired = {
+                status: "Not Executed (Expired)",
+                profit: maxProfit,
+                roc: roc.toFixed(2) + "%",
+                note: "Keep 100% Premium"
+            };
+            
+            const outcomeAssigned = {
+                status: "Executed (Assigned)",
+                action: option.type === 'put' ? "Buy Shares" : "Sell Shares",
+                effPrice: option.type === 'put' ? (option.strike - credit).toFixed(2) : (option.strike + credit).toFixed(2),
+                note: option.type === 'put' ? "New Cost Basis" : "Effective Sell Price"
+            };
+
+            return (
+                <div className="card mt-4 border-t-4 border-emerald-500 bg-slate-800 overflow-hidden">
+                    {/* TABS HEADER */}
+                    <div className="flex border-b border-slate-700 bg-slate-900/50">
+                        <button 
+                            onClick={() => setActiveTab('analysis')}
+                            className={`flex-1 p-3 text-sm font-bold uppercase tracking-wider transition-colors ${activeTab === 'analysis' ? 'tab-active bg-slate-800' : 'tab-inactive hover:bg-slate-800/50'}`}
+                        >
+                            Risk Analysis
+                        </button>
+                        <button 
+                            onClick={() => setActiveTab('wheel')}
+                            className={`flex-1 p-3 text-sm font-bold uppercase tracking-wider transition-colors ${activeTab === 'wheel' ? 'text-purple-400 border-b-2 border-purple-400 bg-slate-800' : 'tab-inactive hover:bg-slate-800/50'}`}
+                        >
+                            Wheel Strategy
+                        </button>
+                    </div>
+
+                    <div className="p-4">
+                        {activeTab === 'wheel' ? (
+                            <WheelStrategy option={option} />
+                        ) : (
+                            <>
+                                {/* Return Metrics Grid */}
+                                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+                                    <div className="bg-slate-900/50 p-2 rounded border border-slate-700">
+                                        <div className="text-[10px] text-slate-400 uppercase">Collateral</div>
+                                        <div className="text-sm font-bold text-white">${collateral.toLocaleString(undefined, {maximumFractionDigits:0})}</div>
+                                    </div>
+                                    <div className="bg-slate-900/50 p-2 rounded border border-slate-700">
+                                        <div className="text-[10px] text-slate-400 uppercase">Max Profit</div>
+                                        <div className="text-sm font-bold text-emerald-400">${maxProfit.toFixed(0)}</div>
+                                    </div>
+                                    <div className="bg-slate-900/50 p-2 rounded border border-slate-700">
+                                        <div className="text-[10px] text-slate-400 uppercase">Return (ROC)</div>
+                                        <div className="text-sm font-bold text-emerald-400">{roc.toFixed(2)}%</div>
+                                    </div>
+                                    <div className="bg-slate-900/50 p-2 rounded border border-slate-700">
+                                        <div className="text-[10px] text-slate-400 uppercase">Annualized</div>
+                                        <div className="text-sm font-bold text-emerald-400">{annualRoc.toFixed(1)}%</div>
+                                    </div>
+                                </div>
+
+                                {/* Outcome Matrix */}
+                                <div className="mb-6 bg-slate-900 p-3 rounded border border-slate-700">
+                                    <div className="text-xs font-bold text-slate-400 uppercase mb-2">Outcome Matrix (At Expiry)</div>
+                                    <div className="grid grid-cols-2 gap-4 text-sm">
+                                        <div className="p-2 border-l-2 border-emerald-500 bg-emerald-900/10">
+                                            <div className="font-bold text-emerald-400">{outcomeExpired.status}</div>
+                                            <div className="text-white">+${outcomeExpired.profit.toFixed(0)} Profit</div>
+                                            <div className="text-xs text-slate-400">{outcomeExpired.roc} ROC</div>
+                                        </div>
+                                        <div className="p-2 border-l-2 border-yellow-500 bg-yellow-900/10">
+                                            <div className="font-bold text-yellow-400">{outcomeAssigned.status}</div>
+                                            <div className="text-white">{outcomeAssigned.action} @ ${option.strike}</div>
+                                            <div className="text-xs text-slate-400">Effective: ${outcomeAssigned.effPrice}</div>
+                                        </div>
+                                    </div>
+                                </div>
+                                
+                                {/* Simulator Controls */}
+                                <div className="space-y-4 mb-6 pt-4 border-t border-slate-700">
+                                    <h5 className="text-xs font-bold text-slate-400 uppercase">Live P&L Simulator (Before Expiry)</h5>
+                                    <div>
+                                        <div className="flex justify-between text-xs text-slate-400 mb-1">
+                                            <span>Underlying Price</span>
+                                            <span className={simPricePercent > 0 ? "text-green-400" : simPricePercent < 0 ? "text-red-400" : "text-white"}>
+                                                {simPricePercent > 0 ? "+" : ""}{simPricePercent}% (${targetPrice.toFixed(2)})
+                                            </span>
+                                        </div>
+                                        <input 
+                                            type="range" min="-20" max="20" step="1"
+                                            value={simPricePercent}
+                                            onChange={(e) => setSimPricePercent(Number(e.target.value))}
+                                            className="slider"
+                                        />
+                                    </div>
+
+                                    <div>
+                                        <div className="flex justify-between text-xs text-slate-400 mb-1">
+                                            <span>Days Passed (Theta Decay)</span>
+                                            <span className="text-white">{simDays} days</span>
+                                        </div>
+                                        <input 
+                                            type="range" min="0" max={Math.floor(option.daysToExp)} step="1"
+                                            value={simDays}
+                                            onChange={(e) => setSimDays(Number(e.target.value))}
+                                            className="slider"
+                                        />
+                                    </div>
+                                </div>
+
+                                {/* Simulator Results */}
+                                <div className="grid grid-cols-3 gap-2 text-center bg-slate-900/50 p-3 rounded-lg border border-slate-700">
+                                    <div>
+                                        <div className="text-[10px] text-slate-400 uppercase tracking-wider">Buy Back Cost</div>
+                                        <div className="text-lg font-bold text-white">${buyBackPrice.toFixed(2)}</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[10px] text-slate-400 uppercase tracking-wider">Net P&L</div>
+                                        <div className={`text-lg font-bold ${pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                            {pnl >= 0 ? "+" : ""}{pnl.toFixed(2)}
+                                        </div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[10px] text-slate-400 uppercase tracking-wider">Profit %</div>
+                                        <div className={`text-lg font-bold ${returnPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                            {returnPct >= 0 ? "+" : ""}{returnPct.toFixed(0)}%
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <ExpiryOutcomeCalculator option={option} spot={spot} />
+                                <SimpleExplanation option={option} spot={spot} />
+                            </>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        // --- MAIN APP ---
+        
+        function App() {
+            const [ticker, setTicker] = useState("AAPL");
+            const [loading, setLoading] = useState(false);
+            const [error, setError] = useState("");
+            const [metrics, setMetrics] = useState(null);
+            
+            const [chain, setChain] = useState([]);
+            const [manualMode, setManualMode] = useState(false);
+            const [manualInput, setManualInput] = useState({ strike: "", type: "put", price: "", expiryDays: 30 });
+            
+            const [selectedAnalysis, setSelectedAnalysis] = useState(null);
+
+            const API_KEY = "gEZA1HnJ4wGa3bbLcjBluU43hr3T8GKs"; 
+
+            const fetchHistory = async (symbol) => {
+                try {
+                    const url = `https://financialmodelingprep.com/stable/historical-price-eod/full?symbol=${symbol}&apikey=${API_KEY}`;
+                    const res = await fetch(url);
+                    if (!res.ok) throw new Error("API Error");
+                    const json = await res.json();
+                    if (!json || json.length === 0) throw new Error("No Data");
+                    return json.reverse(); 
+                } catch (e) {
+                    console.error("Fetch failed", e);
+                    return [];
+                }
+            };
+
+            const analyze = async () => {
+                setLoading(true);
+                setError("");
+                setMetrics(null);
+                setChain([]);
+                setSelectedAnalysis(null);
+
+                try {
+                    const [stockData, benchData] = await Promise.all([
+                        fetchHistory(ticker),
+                        fetchHistory("SPY")
+                    ]);
+
+                    if (stockData.length === 0) throw new Error("Could not find stock data. Check ticker.");
+
+                    const gkVol = calculateGKVol(stockData);
+                    const beta = calculateBeta(stockData, benchData);
+                    const spot = parseFloat(stockData[stockData.length - 1].close);
+
+                    if (isNaN(gkVol) || isNaN(beta) || isNaN(spot)) {
+                        throw new Error("Calculation error: Invalid data points found.");
+                    }
+
+                    const newMetrics = {
+                        vol: gkVol,
+                        beta: beta,
+                        spot: spot,
+                        drift: 0.045 + beta * (0.09 - 0.045)
+                    };
+                    setMetrics(newMetrics);
+
+                    try {
+                        const optUrl = `https://financialmodelingprep.com/api/v3/option-chain/${ticker}?apikey=${API_KEY}`;
+                        const optRes = await fetch(optUrl);
+                        
+                        if (optRes.status === 403 || optRes.status === 401) {
+                            console.warn("FMP Plan Restriction - switching to manual");
+                            setManualMode(true);
+                            return; 
+                        }
+                        
+                        const optJson = await optRes.json();
+                        if (optJson && Array.isArray(optJson) && optJson.length > 0) {
+                            processChain(optJson, newMetrics);
+                            setManualMode(false);
+                        } else {
+                            setManualMode(true);
+                        }
+                    } catch (optErr) {
+                        setManualMode(true);
+                    }
+
+                } catch (e) {
+                    setError(e.message);
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            const processChain = (data, met) => {
+                const r = 0.045;
+                const opportunities = [];
+                const today = new Date();
+                
+                data.forEach(opt => {
+                    if (!opt.expirationDate) return;
+
+                    const exp = new Date(opt.expirationDate);
+                    const daysToExp = (exp - today) / (1000 * 60 * 60 * 24);
+                    
+                    if (daysToExp < 5 || daysToExp > 60) return; 
+
+                    const T = daysToExp / 365;
+                    const K = parseFloat(opt.strike);
+                    const type = opt.callPut ? opt.callPut.toLowerCase() : 'call';
+                    
+                    let mktPrice = 0;
+                    if (opt.lastPrice > 0) mktPrice = parseFloat(opt.lastPrice);
+                    else if (opt.bid > 0 && opt.ask > 0) mktPrice = (parseFloat(opt.bid) + parseFloat(opt.ask)) / 2;
+                    else return; 
+
+                    // SELLER FILTER: We want OTM options (safer to sell)
+                    if (type === 'call' && K < met.spot * 1.02) return; 
+                    if (type === 'put' && K > met.spot * 0.98) return; 
+
+                    const fairVal = blackScholes(met.spot, K, T, r, met.vol, type);
+                    
+                    // SELLER EDGE: Market Price > Fair Value
+                    const edge = fairVal > 0 ? (mktPrice - fairVal) / fairVal : 0;
+
+                    const expectedMean = Math.log(met.spot) + (met.drift - 0.5 * met.vol**2) * T;
+                    const stdDev = met.vol * Math.sqrt(T);
+                    const zScore = stdDev === 0 ? 0 : (Math.log(K) - expectedMean) / stdDev;
+                    const probITM = type === 'call' ? (1 - normalCDF(zScore)) : normalCDF(zScore);
+                    const probProfit = 1 - probITM; 
+
+                    if (edge > 0.05 && probProfit > 0.60) {
+                        opportunities.push({ 
+                            ...opt, 
+                            strike: K,
+                            type,
+                            mktPrice, 
+                            fairVal, 
+                            edge, 
+                            prob: probProfit, 
+                            daysToExp 
+                        });
+                    }
+                });
+                
+                opportunities.sort((a,b) => b.edge - a.edge);
+                setChain(opportunities.slice(0, 50));
+            };
+
+            const handleManualCalculate = () => {
+                if (!metrics) return;
+                
+                const K = parseFloat(manualInput.strike);
+                const days = parseFloat(manualInput.expiryDays);
+                const price = parseFloat(manualInput.price);
+                const type = manualInput.type;
+
+                if (isNaN(K) || isNaN(days) || isNaN(price)) {
+                    setError("Please enter valid numbers");
+                    return;
+                }
+                setError("");
+
+                const T = days / 365;
+                const r = 0.045;
+                
+                const fairVal = blackScholes(metrics.spot, K, T, r, metrics.vol, type);
+                
+                // Seller Edge
+                const edge = fairVal > 0 ? (price - fairVal) / fairVal : 0;
+
+                // Seller Prob Profit (Expiring Worthless)
+                const expectedMean = Math.log(metrics.spot) + (metrics.drift - 0.5 * metrics.vol**2) * T;
+                const stdDev = metrics.vol * Math.sqrt(T);
+                const zScore = stdDev === 0 ? 0 : (Math.log(K) - expectedMean) / stdDev;
+                const probITM = type === 'call' ? (1 - normalCDF(zScore)) : normalCDF(zScore);
+                const probProfit = 1 - probITM;
+
+                const resultObj = {
+                    type,
+                    strike: K,
+                    mktPrice: price, // Credit
+                    daysToExp: days,
+                    fairVal,
+                    edge,
+                    prob: probProfit
+                };
+
+                setSelectedAnalysis(resultObj);
+            };
+
+            return (
+                <div className="max-w-md mx-auto p-4 pb-20">
+                    {/* Header */}
+                    <div className="mb-6 text-center">
+                        <h1 className="text-2xl font-bold text-emerald-400 tracking-tight">Theta Merchant</h1>
+                        <p className="text-xs text-slate-400">Premium Seller & Risk Analyzer</p>
+                    </div>
+
+                    {/* Input */}
+                    <div className="flex gap-2 mb-4">
+                        <input 
+                            type="text" 
+                            value={ticker} 
+                            onChange={(e) => setTicker(e.target.value.toUpperCase())}
+                            onKeyDown={(e) => e.key === 'Enter' && analyze()}
+                            className="input-dark p-3 rounded w-full font-bold text-center uppercase tracking-widest focus:ring-2 focus:ring-emerald-600 outline-none transition-all"
+                            placeholder="TICKER"
+                        />
+                        <button 
+                            onClick={analyze} 
+                            disabled={loading}
+                            className={`p-3 rounded font-semibold w-1/3 transition-colors ${loading ? 'bg-slate-700 text-slate-400' : 'bg-emerald-600 hover:bg-emerald-500 text-white'}`}
+                        >
+                            {loading ? "..." : "SCAN"}
+                        </button>
+                    </div>
+
+                    {error && <div className="bg-red-900/50 border border-red-800 text-red-200 p-3 rounded mb-4 text-sm text-center">{error}</div>}
+
+                    {/* Metrics Dashboard */}
+                    {metrics && (
+                        <div className="grid grid-cols-3 gap-2 mb-6 animate-fade-in">
+                            <div className="card p-3 text-center">
+                                <div className="text-[10px] text-slate-400 uppercase tracking-wider">Spot Price</div>
+                                <div className="text-lg font-bold">${metrics.spot.toFixed(2)}</div>
+                            </div>
+                            <div className="card p-3 text-center border-emerald-500/30 bg-emerald-900/10">
+                                <div className="text-[10px] text-emerald-300 uppercase tracking-wider">Hist Vol</div>
+                                <div className="text-lg font-bold text-emerald-300">{(metrics.vol * 100).toFixed(1)}%</div>
+                            </div>
+                            <div className="card p-3 text-center">
+                                <div className="text-[10px] text-slate-400 uppercase tracking-wider">Beta</div>
+                                <div className="text-lg font-bold">{metrics.beta.toFixed(2)}</div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Analysis View */}
+                    {metrics && selectedAnalysis && (
+                        <div className="mb-6 animate-slide-up">
+                            <div className="flex justify-between items-end mb-2">
+                                <h3 className="text-sm font-semibold text-slate-300 uppercase tracking-wider">Seller Analysis</h3>
+                                <button 
+                                    onClick={() => setSelectedAnalysis(null)}
+                                    className="text-xs text-emerald-400 hover:text-emerald-300"
+                                >
+                                    Close
+                                </button>
+                            </div>
+                            
+                            <div className="bg-slate-900 rounded p-4 border border-slate-700 shadow-xl">
+                                <div className="grid grid-cols-2 gap-4 mb-4 border-b border-slate-800 pb-4">
+                                    <div>
+                                        <div className="text-xs text-slate-400">Fair Value</div>
+                                        <div className="text-2xl font-bold text-white">${selectedAnalysis.fairVal.toFixed(2)}</div>
+                                        <div className="text-[10px] text-slate-500">Credit Rec: ${selectedAnalysis.mktPrice.toFixed(2)}</div>
+                                    </div>
+                                    <div className="text-right">
+                                        <div className="text-xs text-slate-400">Overpricing Edge</div>
+                                        <div className={`text-2xl font-bold ${selectedAnalysis.edge > 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                            {selectedAnalysis.edge > 0 ? "+" : ""}{(selectedAnalysis.edge * 100).toFixed(1)}%
+                                        </div>
+                                        <div className="text-[10px] text-slate-500">
+                                            Prob. Profit: {(selectedAnalysis.prob * 100).toFixed(0)}%
+                                        </div>
+                                    </div>
+                                </div>
+                                
+                                <ScenarioAnalyzer 
+                                    option={selectedAnalysis} 
+                                    spot={metrics.spot} 
+                                    vol={metrics.vol} 
+                                    r={0.045} 
+                                />
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Manual Input Form */}
+                    {metrics && !selectedAnalysis && (manualMode || chain.length === 0) && (
+                        <div className="card p-4">
+                            <h3 className="text-sm font-semibold text-emerald-500 mb-4 uppercase tracking-wider flex items-center gap-2">
+                                <span>🛠️ Premium Calculator</span>
+                            </h3>
+                            <p className="text-xs text-slate-400 mb-4">
+                                Enter the option you want to SELL.
+                            </p>
+                            
+                            <div className="grid grid-cols-2 gap-3 mb-3">
+                                <div>
+                                    <label className="text-[10px] text-slate-500 block mb-1 uppercase">Type</label>
+                                    <select 
+                                        className="input-dark w-full p-2 rounded text-sm"
+                                        value={manualInput.type}
+                                        onChange={e => setManualInput({...manualInput, type: e.target.value})}
+                                    >
+                                        <option value="put">Put (Cash Sec)</option>
+                                        <option value="call">Call (Covered)</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="text-[10px] text-slate-500 block mb-1 uppercase">Strike ($)</label>
+                                    <input 
+                                        type="number" 
+                                        className="input-dark w-full p-2 rounded text-sm"
+                                        value={manualInput.strike}
+                                        onChange={e => setManualInput({...manualInput, strike: e.target.value})}
+                                        placeholder="e.g. 150"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="text-[10px] text-slate-500 block mb-1 uppercase">Credit ($)</label>
+                                    <input 
+                                        type="number" 
+                                        className="input-dark w-full p-2 rounded text-sm"
+                                        value={manualInput.price}
+                                        onChange={e => setManualInput({...manualInput, price: e.target.value})}
+                                        placeholder="Premium Rec."
+                                    />
+                                </div>
+                                <div>
+                                    <label className="text-[10px] text-slate-500 block mb-1 uppercase">Days Left</label>
+                                    <input 
+                                        type="number" 
+                                        className="input-dark w-full p-2 rounded text-sm"
+                                        value={manualInput.expiryDays}
+                                        onChange={e => setManualInput({...manualInput, expiryDays: e.target.value})}
+                                        placeholder="e.g. 30"
+                                    />
+                                </div>
+                            </div>
+                            
+                            <button 
+                                onClick={handleManualCalculate}
+                                className="w-full bg-slate-700 hover:bg-slate-600 text-white p-3 rounded text-sm font-semibold shadow-lg"
+                            >
+                                Calculate Returns & Risks
+                            </button>
+                        </div>
+                    )}
+
+                    {/* Auto-Detected List */}
+                    {metrics && !manualMode && chain.length > 0 && !selectedAnalysis && (
+                        <div>
+                            <h3 className="text-sm font-semibold text-slate-400 mb-2 uppercase tracking-wider">
+                                High Premium Opportunities
+                            </h3>
+                            <div className="space-y-2">
+                                {chain.map((opt, i) => (
+                                    <div 
+                                        key={i} 
+                                        onClick={() => setSelectedAnalysis(opt)}
+                                        className="card p-3 flex justify-between items-center cursor-pointer hover:bg-slate-800 transition-colors group"
+                                    >
+                                        <div>
+                                            <div className="font-bold text-sm flex items-center gap-2">
+                                                <span className={opt.type === 'call' ? 'text-orange-400' : 'text-blue-400'}>
+                                                    {opt.type === 'call' ? 'C' : 'P'}
+                                                </span>
+                                                ${opt.strike} 
+                                                <span className="text-slate-500 font-normal text-xs bg-slate-900 px-1.5 py-0.5 rounded">
+                                                    {Math.round(opt.daysToExp)}d
+                                                </span>
+                                            </div>
+                                            <div className="text-xs text-slate-500 mt-1">
+                                                Credit: ${opt.mktPrice.toFixed(2)}
+                                            </div>
+                                        </div>
+                                        <div className="text-right">
+                                            <div className="text-emerald-400 font-bold text-sm bg-emerald-900/20 px-2 py-1 rounded">
+                                                +{(opt.edge * 100).toFixed(0)}% Edge
+                                            </div>
+                                            <div className="text-[10px] text-slate-500 mt-1 group-hover:text-emerald-400">
+                                                Analyze Risk →
+                                            </div>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
